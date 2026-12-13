@@ -139,7 +139,9 @@ textarea{resize:none;line-height:1.7;min-height:88px}
 .time-slot{border:1px solid var(--line);padding:10px 6px;text-align:center;cursor:pointer;font-size:.72rem;color:var(--ink-mid);letter-spacing:.04em;transition:all .15s}
 .time-slot:hover{border-color:rgba(30,58,43,.4);color:var(--ink)}
 .time-slot.selected{background:var(--ink);border-color:var(--ink);color:var(--card)}
-.time-slot.unavail{opacity:.35;pointer-events:none;text-decoration:line-through}
+.time-slot.unavail{opacity:.4;pointer-events:none;background:#f1f1ef;color:#8a8a85}
+.time-slot small{display:block;font-size:.58rem;letter-spacing:.06em;margin-top:2px;text-transform:uppercase}
+.time-slot.loading{opacity:.5;pointer-events:none}
 
 /* POLICY NOTE */
 .policy-note{font-size:.72rem;font-weight:300;color:var(--ink-soft);line-height:1.75;margin-bottom:24px;padding-left:14px;border-left:2px solid var(--line)}
@@ -528,6 +530,11 @@ const CFG = {
     6: ['11:00–13:00','13:00–16:00','16:00–18:00','18:00–20:00'],
   },
 
+  /* Live availability from Song's Google Calendar (Apps Script web app URL ending in /exec).
+     Leave '' to use only blockedDates/bookedSlots below. */
+  availabilityApi: 'https://script.google.com/macros/s/AKfycbzq0RhSv5m_XGqwsSbRtAJkt6-Gxigd57CrI0SLybk8y1H1c_AeE8gyYjn9qr9Ho1hkrA/exec',
+
+
   blockedDates: [], // ปิดทั้งวัน ไม่มีใครอยู่ร้าน ['2026-05-01']
   bookedSlots: {
     
@@ -562,6 +569,10 @@ async function goToStripe(){
   btn.textContent = 'Redirecting to Stripe...';
   btn.disabled = true;
 
+  /* Reserve the slot on Song's calendar (re-checks it is still free) */
+  const rsv = await reserveSlot(ref, data);
+  if(!rsv.ok){ btn.textContent='Pay with card →'; btn.disabled=false; return; }
+
   /* Upload reference photos and send email */
   const photosUrl = await uploadReferencePhotos();
   await sendEmail(ref, data, 'Card — Stripe Payment Link', null, photosUrl);
@@ -582,6 +593,60 @@ function buildPromptPayQR(){
   }catch(e){ console.error('QR build error:',e); }
 }
 
+/* ── LIVE AVAILABILITY (Google Calendar via Apps Script) ── */
+const AV = { days:{}, capacity:2, loadedMonths:{}, pending:{} };
+function monthKey(y,m){ return y+'-'+String(m+1).padStart(2,'0'); }
+async function loadAvailability(y,m){
+  if(!CFG.availabilityApi) return false;
+  const key=monthKey(y,m);
+  if(AV.loadedMonths[key]||AV.pending[key]) return false;
+  AV.pending[key]=true;
+  try{
+    const from=key+'-01';
+    const to=key+'-'+String(new Date(y,m+1,0).getDate()).padStart(2,'0');
+    const res=await fetch(CFG.availabilityApi+'?action=availability&from='+from+'&to='+to);
+    const json=await res.json();
+    if(json&&json.ok){
+      AV.capacity=json.capacity||AV.capacity;
+      Object.assign(AV.days,json.days);
+      AV.loadedMonths[key]=true;
+      return true;
+    }
+  }catch(e){ console.warn('Availability unavailable, using static settings:',e); }
+  finally{ delete AV.pending[key]; }
+  return false;
+}
+function slotFull(dateStr,slot){
+  const d=AV.days[dateStr]; if(!d) return false;
+  return d.closed || ((d.slots&&d.slots[slot])||0) >= AV.capacity;
+}
+function dayFull(dateStr,dow){
+  const d=AV.days[dateStr]; if(!d) return false;
+  if(d.closed) return true;
+  const slots=CFG.openHours[dow]||[];
+  return slots.length>0 && slots.every(s=>slotFull(dateStr,s));
+}
+async function reserveSlot(ref,data){
+  /* Adds a PENDING event to Song's calendar. Fails open (booking still goes by email) if the calendar is unreachable. */
+  if(!CFG.availabilityApi||!data.time||data.time==='Any available') return {ok:true};
+  try{
+    const res=await fetch(CFG.availabilityApi,{
+      method:'POST', headers:{'Content-Type':'text/plain;charset=utf-8'},
+      body:JSON.stringify({action:'book',ref,date:data.date,time:data.time,name:(data.fname+' '+data.lname).trim(),
+        deposit:data.deposit,style:data.style,size:data.size,placement:data.placement,idea:data.idea,
+        email:data.email,phone:data.phone,country:data.country,payMethod:data.payMethod})
+    });
+    const json=await res.json();
+    if(json&&json.ok===false&&json.error==='full'){
+      alert('Sorry — that time slot was just taken. Please choose another time.');
+      AV.loadedMonths={}; selTime='';
+      showStep(2);
+      return {ok:false};
+    }
+  }catch(e){ console.warn('Calendar sync failed (continuing):',e); }
+  return {ok:true};
+}
+
 /* ── CALENDAR ── */
 function calInit(){
   const now=new Date(); calYear=now.getFullYear(); calMonth=now.getMonth();
@@ -597,6 +662,7 @@ function fmtDate(d){
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 }
 function renderCal(){
+  loadAvailability(calYear,calMonth).then(fresh=>{ if(fresh){ renderCal(); if(selDate) renderTimeSlots(selDate); } });
   const now=new Date(); now.setHours(0,0,0,0);
   document.getElementById('cal-month-label').textContent=MONTH_NAMES[calMonth]+' '+calYear;
   const isPast=(calYear<now.getFullYear())||(calYear===now.getFullYear()&&calMonth<now.getMonth());
@@ -615,7 +681,7 @@ function renderCal(){
     const dateStr=fmtDate(date); const dow=date.getDay();
     const isToday=date.getTime()===now.getTime();
     const isPast=date<now;
-    const isBlocked=CFG.blockedDates.includes(dateStr);
+    const isBlocked=CFG.blockedDates.includes(dateStr)||dayFull(dateStr,dow);
     const isClosed=CFG.openHours[dow]===null;
     const isSelected=selDate&&fmtDate(selDate)===dateStr;
     if(isToday) cell.classList.add('today-dot');
@@ -645,7 +711,7 @@ function renderTimeSlots(date){
   document.getElementById('time-field').style.display='block';
   allSlots.forEach(slot=>{
     const el=document.createElement('div'); el.className='time-slot'; el.textContent=slot;
-    if(booked.includes(slot)){ el.classList.add('unavail'); }
+    if(booked.includes(slot)||slotFull(dateStr,slot)){ el.classList.add('unavail'); el.innerHTML=slot+'<small>Fully booked</small>'; }
     else{ el.onclick=()=>{ document.querySelectorAll('.time-slot').forEach(s=>s.classList.remove('selected')); el.classList.add('selected'); selTime=slot; }; }
     wrap.appendChild(el);
   });
@@ -726,7 +792,8 @@ function showStep(n){
 function next(from){
   if(from===0){ if(!document.getElementById('fname').value.trim()||!document.getElementById('email').value.trim()){alert('Please enter your name and email.');return;} }
   if(from===1){ if(!document.getElementById('style').value){alert('Please select a tattoo style.');return;} if(!selSize){alert('Please select an estimated size.');return;} }
-  if(from===2){ if(!selDate){alert('Please select a date from the calendar.');return;} }
+  if(from===2){ if(!selDate){alert('Please select a date from the calendar.');return;}
+    if(CFG.availabilityApi&&!selTime&&(CFG.openHours[selDate.getDay()]||[]).length){alert('Please select a time slot.');return;} }
   showStep(from+1);
 }
 function back(from){ showStep(from-1); }
@@ -865,6 +932,10 @@ async function submitPromptPay(){
 
   try{
     const ref = makeRef();
+
+    /* Reserve the slot on Song's calendar (re-checks it is still free) */
+    const rsv = await reserveSlot(ref, data);
+    if(!rsv.ok) return;
 
     /* Upload reference photos and payslip to ImgBB */
     const [photosUrl, payslipUrl] = await Promise.all([
